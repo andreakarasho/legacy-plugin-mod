@@ -63,6 +63,8 @@ struct State {
     /// (x, y, distance) of the walk-to being waited for.
     walk_target: Option<(i32, i32, i32)>,
     down: Vec<bool>,
+    /// The SDL keycode each held virtual-key was reported with (its release repeats it).
+    sdl: Vec<u32>,
     any_down: bool,
 }
 
@@ -118,18 +120,22 @@ fn input(mut cmds: Commands, kb: Option<Res<KeyboardInput>>, mouse: Option<Res<M
         let frame = input_frame(&kb, mouse.as_deref());
         if s.down.is_empty() {
             s.down = vec![false; 256];
+            s.sdl = vec![0; 256];
         }
 
         let mut down = vec![false; 256];
-        for &vk in &frame.keys {
+        for &(vk, sdl) in &frame.keys {
             down[vk as usize] = true;
+            if !s.down[vk as usize] {
+                s.sdl[vk as usize] = sdl;
+            }
         }
         for vk in 1..256usize {
             if down[vk] == s.down[vk] {
                 continue;
             }
             s.down[vk] = down[vk];
-            let sdl = sdl_keycode(vk as u8);
+            let sdl = s.sdl[vk];
             if sdl == 0 {
                 continue;
             }
@@ -139,12 +145,14 @@ fn input(mut cmds: Commands, kb: Option<Res<KeyboardInput>>, mouse: Option<Res<M
             if legacy_plugins::hotkey(sdl as i32, frame.mods as i32, down[vk]) || !down[vk] {
                 continue;
             }
-            cmds.send(InputConsume::key(vk as u32));
+            if let Some(code) = cuo_mod_sdk::vk::to_key_code(vk as u8) {
+                cmds.send(InputConsume::key(code));
+            }
         }
 
         // Legacy also pinged (0,0,false) while nothing was held; some assistants use it
         // as a "keyboard idle" edge to release held actions.
-        let any = frame.keys.iter().any(|&k| k != 0);
+        let any = !frame.keys.is_empty();
         if !any && s.any_down {
             legacy_plugins::hotkey(0, 0, false);
         }
@@ -165,11 +173,12 @@ struct InputFrame {
     mods: u32,
     wheel: i8,
     buttons: u8,
-    keys: Vec<u8>,
+    /// (virtual-key, SDL keycode) of each key held or pressed, modifiers included.
+    keys: Vec<(u8, u32)>,
 }
 
-// SDL_Keymod bits (what the legacy client passed through untouched), from the modifier
-// key codes (Win32 VK: what `cuo:input/keyboard` reports).
+// SDL_Keymod bits (what the legacy client passed through untouched), by the modifier's
+// virtual-key.
 const KMOD: [(i32, u32); 8] = [
     (160, 0x0001), // left shift
     (161, 0x0002), // right shift
@@ -186,20 +195,38 @@ const KMOD: [(i32, u32); 8] = [
 /// field has focus), the SDL_Keymod derived from them, and the wheel notch / middle / X
 /// presses (`cuo:input/mouse`).
 fn input_frame(kb: &KeyboardInput, mouse: Option<&MouseInput>) -> InputFrame {
-    let mut down = [false; 256];
-    for &k in kb.pressed.iter().chain(&kb.pressed_once) {
-        if (1..256).contains(&k) {
-            down[k as usize] = true;
+    let mut keys: Vec<(u8, u32)> = Vec::new();
+    for k in kb.pressed.iter().chain(&kb.pressed_once) {
+        match cuo_mod_sdk::vk::from_key_code(k.code) {
+            Some(vk) if !keys.iter().any(|(v, _)| *v == vk) => keys.push((vk, sdl_of(k, vk))),
+            _ => {}
         }
     }
-    let mods = KMOD.iter().filter(|&&(vk, _)| down[vk as usize]).fold(0, |m, &(_, bit)| m | bit);
+    // The host gives the modifiers as flags, not keys: the plugins saw them as the left ones.
+    for (held, vk) in [(kb.mods.shift, 160), (kb.mods.ctrl, 162), (kb.mods.alt, 164)] {
+        if held {
+            keys.push((vk, sdl_keycode(vk)));
+        }
+    }
+    keys.sort_unstable();
+    let mods = KMOD.iter().filter(|&&(vk, _)| keys.iter().any(|(v, _)| *v as i32 == vk)).fold(0, |m, &(_, bit)| m | bit);
     let (wheel, buttons) = mouse.map_or((0, 0), |m| {
         (
             if m.wheel > 0.0 { 1 } else if m.wheel < 0.0 { -1 } else { 0 },
             m.middle_pressed as u8 | (m.x1_pressed as u8) << 1 | (m.x2_pressed as u8) << 2,
         )
     });
-    InputFrame { mods, wheel, buttons, keys: (1..256u16).filter(|&k| down[k as usize]).map(|k| k as u8).collect() }
+    InputFrame { mods, wheel, buttons, keys }
+}
+
+/// A key's SDL keycode: for a character key, what it types on the player's layout (SDL's
+/// keycodes are that character, so a plugin's table holds e.g. 'ò'); else by virtual-key.
+fn sdl_of(key: &Key, vk: u8) -> u32 {
+    let mut c = key.name.chars();
+    match (c.next(), c.next()) {
+        (Some(ch), None) if !ch.is_control() && !ch.is_whitespace() => ch.to_lowercase().next().unwrap_or(ch) as u32,
+        _ => sdl_keycode(vk),
+    }
 }
 
 /// The SDL keycode of a Win32 virtual-key code (what TinyEcs KeyCode is); 0 = none worth
@@ -412,7 +439,7 @@ fn apply(s: &mut State, request: Request) {
         }
         Request::WalkTo { x, y, z, distance } => {
             let at = Point { x: x as u16, y: y as u16, z: z as i8 };
-            actions::walk_to_within(at, distance.max(0) as u32);
+            actions::walk_to(at, distance.max(0) as u32);
             s.walk_target = Some((x, y, distance.max(0)));
         }
     }
@@ -452,3 +479,22 @@ fn split_frames<'a>(data: &'a [u8], lengths: &[i16]) -> Vec<&'a [u8]> {
 }
 
 export_mod!(setup);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugins_get_sdl_keycodes_from_the_layout_and_the_modifiers_as_keys() {
+        let key = |code, name: &str| Key { code, name: name.into(), mods: KeyMods { ctrl: true, ..Default::default() } };
+        let kb = KeyboardInput {
+            pressed: vec![key(key_code::SEMICOLON, "ò"), key(key_code::F1, "F1")],
+            pressed_once: vec![],
+            mods: KeyMods { ctrl: true, ..Default::default() },
+        };
+        let f = input_frame(&kb, None);
+        // 'ò' as the Italian layout types it; F1 and left Ctrl by virtual-key
+        assert_eq!(f.keys, vec![(0x70, 0x4000_003A), (162, 0x4000_00E0), (0xba, 'ò' as u32)]);
+        assert_eq!(f.mods, 0x0040);
+    }
+}
